@@ -20,6 +20,7 @@ import Set      "mo:core/Set";
 import Nat8    "mo:core/Nat8";
 import Nat64   "mo:core/Nat64";
 import Blob    "mo:core/Blob";
+import Time    "mo:core/Time";
 import MemoryTemple "memory_temple";
 import ADRE "adre";
 import ModelPromotion "model_promotion";
@@ -695,6 +696,10 @@ actor {
   var sovereignCardiacOutput : Float = 1.15;
   // Sovereign heart fired this ICP block
   var sovereignHeartFired : Bool = false;
+  // Actual IC callback timestamps, distinct from modeled cardiac interval.
+  var cardiacLastPulseNs : ?Int = null;
+  var cardiacObservedRRMs : ?Float = null;
+  var cardiacLastCallbackNs : ?Int = null;
   // SOVEREIGN HEART RESIDENT — resident/computate split
   // All persistent heart state lives here. heartComputate writes back each beat.
   var heartResident : Heart.HeartResident = Heart.initHeartResident();
@@ -3296,10 +3301,13 @@ actor {
         serotonin      = neuroSerotonin;
       };
       let residentWithNT = Heart.withNeurochemicals(heartResident, nt);
+      let previousCardiacBeat = heartResident.beatCount;
+      let nowNs = Time.now();
+      cardiacLastCallbackNs := ?nowNs;
       // Run heartComputate — advances HH biology, reads harmonic field from SovereignLaws
       let (newResident, heartSignal) = Heart.heartComputate(
         residentWithNT,
-        0,         // now: Int (nanoseconds, 0 = relative timing via beatCount)
+        nowNs,     // actual IC callback timestamp (nanoseconds)
         coherenceC, // readiness
         arousal,   // queueD proxy
       );
@@ -3307,9 +3315,17 @@ actor {
       heartResident        := newResident;
       // Keep legacy HeartState in sync for backward-compat query functions
       sovereignHeart       := newResident.heartState;
-      sovereignHeartFired  := heartSignal.beatCount > heartResident.beatCount - 1;
+      sovereignHeartFired  := heartSignal.beatCount > previousCardiacBeat;
 
-      if (sovereignHeart.beatCount > heartIntervalCount) {
+      if (sovereignHeartFired) {
+        // Compare cumulative counters before replacing resident. Never subtract 1 from Nat(0).
+        switch (cardiacLastPulseNs) {
+          case (?before) {
+            if (nowNs > before) { cardiacObservedRRMs := ?((nowNs - before).toFloat() / 1_000_000.0) };
+          };
+          case null {};
+        };
+        cardiacLastPulseNs := ?nowNs;
         // Record interval in rolling buffer
         heartIntervalBuffer[heartIntervalHead % 32] := sovereignHeart.currentRateMs;
         heartIntervalHead   += 1;
@@ -3884,6 +3900,16 @@ actor {
   };
 
   /// Current heart rate in BPM (60000 / currentRateMs)
+  /// Scheduler callbacks, physiological model target and observed pulses are separate.
+  public query func getOrganismPulseClock() : async {
+    schedulerTicks : Nat; cardiacPulses : Nat; targetIntervalMs : Float;
+    observedRRMs : ?Float; lastCallbackNs : ?Int; lastPulseNs : ?Int;
+  } {{
+    schedulerTicks = beatCount; cardiacPulses = heartResident.beatCount;
+    targetIntervalMs = sovereignHeart.currentRateMs; observedRRMs = cardiacObservedRRMs;
+    lastCallbackNs = cardiacLastCallbackNs; lastPulseNs = cardiacLastPulseNs;
+  }};
+
   public query func getHeartRateBPM() : async Float {
     Heart.heartRateBPM(sovereignHeart.currentRateMs)
   };
